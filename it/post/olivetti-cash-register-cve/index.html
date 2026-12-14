@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="it"><meta charset="utf-8"><meta name="generator" content="Hugo 0.170.0"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark"><title>Vulnerabilità in un registratore di cassa Olivetti&nbsp;&ndash;&nbsp;Jacopo Jannone - blog</title><link rel="stylesheet" href="/css/core.min.dff7666ec4f30da828d1b8e58b57a70b07df267d190caed9e651fd615e5e746ce29c668d02a1d2f00b6e18291bf9055a.css" integrity="sha384-3/dmbsTzDago0bjli1enCwffJn0ZDK7Z5lH9YV5edGzinGaNAqHS8AtuGCkb&#43;QVa"><meta name="twitter:card" content="summary" />
+<meta name="twitter:title" content="Vulnerabilità in un registratore di cassa Olivetti" />
+<meta name="og:title" content="Vulnerabilità in un registratore di cassa Olivetti" />
+<meta name="og:description" content="The Olivetti Form 200 Plus cash register, widely used in Italy, is affected by two vulnerabilities that allow root-level device compromise" /><body><section id="header">
+    <div class="header wrap"><span class="header left-side"><a class="site home" href="/it/"><span class="site name">Jacopo Jannone - blog</span></a>
+            </span>
+        <span class="header right-side"><span class="header lang-switcher">
+                    <span>it</span><a href="https://blog.jacopo.io/en/post/olivetti-cash-register-cve/">en</a></span></span></div></section>
+<section id="content"><div class="article-container"><section class="article header"><h1 class="article title">Vulnerabilità in un registratore di cassa Olivetti</h1><p class="article date">14 dicembre 2026<span class="lang lang-warn">Articolo disponibile solo in inglese 🇬🇧</span></p></section>
+<article class="article markdown-body"><p>The Olivetti Form 200 Plus cash register, widely used in Italy, is affected by two vulnerabilities that allow root-level device compromise. I discovered them together with <a href="https://jacopomoioli.com" target="_blank">Jacopo Moioli</a> during an independent research project, and this post shares the technical details.</p>
+<p>The two vulnerabilities were assigned CVE IDs <a href="https://www.cve.org/CVERecord?id=CVE-2026-112166" target="_blank">CVE-2026-112166</a> and <a href="https://www.cve.org/CVERecord?id=CVE-2026-112167" target="_blank">CVE-2026-112167</a>. We reported them to the device manufacturer through <a href="https://www.acn.gov.it/portale/csirt-italia" target="_blank">CSIRT Italia</a> as part of a coordinated vulnerability disclosure process, and they were remediated during the past few months.</p>
+<p>This post is our initial technical disclosure of the details of the two vulnerabilities; we’ll be publishing a more detailed write-up later on, covering our methodology and reverse engineering process.</p>
+<h2 id="tldr">TL;DR</h2>
+<p>We identified two vulnerabilities in the Olivetti Form 200 Plus cash register:</p>
+<ul>
+<li><strong>CVE-2026-112166</strong> is an unauthenticated remote code execution chain involving two web services exposed by the device. An attacker with network access can write arbitrary content to privileged filesystem locations and trigger code execution as root.</li>
+<li><strong>CVE-2026-112167</strong> is the presence of an unauthenticated root shell exposed via the device&rsquo;s serial interface. An attacker with physical access can activate a &ldquo;debug mode&rdquo; from the startup menu and access the shell using a serial console.</li>
+</ul>
+<p>Each of the two issues allows full compromise of the device, including access to stored data and secrets, persistent modification of the operating system, and tampering with the software that processes fiscal data.</p>
+<h2 id="cve-2026-112166-remote-code-execution-via-unauthenticated-mft_webservices-arbitrary-file-write">CVE-2026-112166: Remote Code Execution via Unauthenticated <code>mft_webservices</code> Arbitrary File Write</h2>
+<h3 id="summary">Summary</h3>
+<p>The <code>mft_webservices</code> service accepts binary ticket payloads over a custom TCP protocol, parses them, and writes the resulting XML ticket to a path supplied inside the payload. With the output path being attacker-controllable, a crafted request can write arbitrary content in attacker-chosen files accessible to the service. By overwriting a legitimate shell script later executed with root privileges by <code>oli_webservice.cgi</code>, the arbitrary file write vulnerability can be escalated to root command execution.</p>
+<h3 id="description">Description</h3>
+<p>The <code>/usr/bin/mft_webservices</code> service, running as root and exposed on port <code>9220</code> TCP, implements a custom socket-based protocol. Each request begins with a 12-byte dispatch header containing a command ID, request ID and payload size:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Frame offset</th>
+					<th>Field</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>0x000</code></td>
+					<td><code>cmd</code></td>
+			</tr>
+			<tr>
+					<td><code>0x004</code></td>
+					<td><code>request_id</code></td>
+			</tr>
+			<tr>
+					<td><code>0x008</code></td>
+					<td><code>size</code></td>
+			</tr>
+	</tbody>
+</table>
+<p>When the command ID is set to <code>2</code>, thereby selecting the OLI web-ticket handler, and the request ID is set to <code>2</code>, thereby selecting the queued web-ticket operation, the service reads the supplied binary ticket payload, validates its structure, and converts fixed-offset ticket fields into an XML ticket document.</p>
+<p>The beginning of the binary payload is treated as the destination path where the generated XML ticket should be written, while later offsets contain ticket-specific fields such as date, number, operation and operator:</p>
+<table>
+	<thead>
+			<tr>
+					<th>Frame offset</th>
+					<th>Payload offset</th>
+					<th>Field</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>0x00C</code></td>
+					<td><code>0x000</code></td>
+					<td><code>output path</code></td>
+			</tr>
+			<tr>
+					<td><code>0x08D</code></td>
+					<td><code>0x081</code></td>
+					<td><code>serialNumber</code></td>
+			</tr>
+			<tr>
+					<td><code>0x09B</code></td>
+					<td><code>0x08F</code></td>
+					<td><code>TICKET_DATE</code></td>
+			</tr>
+			<tr>
+					<td><code>0x0B0</code></td>
+					<td><code>0x0A4</code></td>
+					<td><code>TICKET_NUMBER</code></td>
+			</tr>
+			<tr>
+					<td><code>0x0C5</code></td>
+					<td><code>0x0B9</code></td>
+					<td><code>TICKET_TYPE</code></td>
+			</tr>
+			<tr>
+					<td><code>0x0CA</code></td>
+					<td><code>0x0BE</code></td>
+					<td><code>OPERATION</code></td>
+			</tr>
+			<tr>
+					<td><code>0x0CF</code></td>
+					<td><code>0x0C3</code></td>
+					<td><code>OPERATOR</code></td>
+			</tr>
+	</tbody>
+</table>
+<p>After this fixed ticket area, the payload contains one or more structures representing fiscal operations such as sale, returned goods, discount etc. The <code>SALE</code> substructure is reported below.</p>
+<table>
+	<thead>
+			<tr>
+					<th>Frame offset</th>
+					<th>Payload offset</th>
+					<th>Field</th>
+			</tr>
+	</thead>
+	<tbody>
+			<tr>
+					<td><code>0x142</code></td>
+					<td><code>0x136</code></td>
+					<td><code>ID</code></td>
+			</tr>
+			<tr>
+					<td><code>0x143</code></td>
+					<td><code>0x137</code></td>
+					<td><code>OPTYPE</code></td>
+			</tr>
+			<tr>
+					<td><code>0x148</code></td>
+					<td><code>0x13C</code></td>
+					<td><code>BARCODETYPE</code></td>
+			</tr>
+			<tr>
+					<td><code>0x14D</code></td>
+					<td><code>0x141</code></td>
+					<td><code>NUMBER</code></td>
+			</tr>
+			<tr>
+					<td><code>0x196</code></td>
+					<td><code>0x18A</code></td>
+					<td><code>LISTPRICE</code></td>
+			</tr>
+			<tr>
+					<td><code>0x19B</code></td>
+					<td><code>0x18F</code></td>
+					<td><code>SALETYPE</code></td>
+			</tr>
+			<tr>
+					<td><code>0x1D5</code></td>
+					<td><code>0x1C9</code></td>
+					<td><code>IVA</code></td>
+			</tr>
+			<tr>
+					<td><code>0x21C</code></td>
+					<td><code>0x210</code></td>
+					<td><code>AMOUNT</code></td>
+			</tr>
+			<tr>
+					<td><code>0x22A</code></td>
+					<td><code>0x21E</code></td>
+					<td><code>QUANTITY</code></td>
+			</tr>
+			<tr>
+					<td><code>0x232</code></td>
+					<td><code>0x226</code></td>
+					<td><code>M_QUANTITY</code></td>
+			</tr>
+			<tr>
+					<td><code>0x23A</code></td>
+					<td><code>0x22E</code></td>
+					<td><code>S_QUANTITY</code></td>
+			</tr>
+	</tbody>
+</table>
+<p>After parsing, <code>mft_webservices</code> builds an XML <code>&lt;TICKET&gt;</code> document and writes it to the path supplied inside the ticket payload. Because both the output path and XML fields values are attacker-controlled, this service can be exploited to obtain an Arbitrary File Write primitive.</p>
+<p>An attacker could exploit this by placing filler text in the unused XML fields and inserting bash commands wrapped between newlines into string fields written directly into the XML document. The resulting Bash file can be executed: even though the XML tag lines will cause syntax errors, the malicious, “newline-escaped” ones will be executed as regular shell commands.</p>
+<p>By overwriting the <code>/etc/olivetti/create_database_tarball.sh</code> script, which is legitimately executed by <code>oli_webservice.cgi</code> when the <code>GetSavedTickets</code> operation is requested via SOAP, the Arbitrary File Write vulnerability can be elevated into a Remote Code Execution.</p>
+<p>The following screenshot shows a successful reproduction of the attack:</p>
+<p>
+    <span class="image-container">
+        <span class="link">
+            <img src="/olivetti-cash-register-cve/dfb63cc3-11c7-4e65-b169-024dbf638c20.png" style="display: block; width: 100%; max-width: 50em; height: auto; margin: 1.5em auto">
+        </span>
+    </span>
+</p>
+<p>The execution of this attack chain allows an unauthenticated attacker with network access to the cash register to obtain unrestricted root-level access. This would allow them to read or modify stored data and secrets, persistently alter the operating system, install arbitrary software, steal credentials, and establish persistent remote access, for example by adding an SSH authorized key.</p>
+<h2 id="cve-2026-112167-unauthenticated-root-shell-via-openwrt-failsafe-mode-on-an-exposed-serial-console">CVE-2026-112167: Unauthenticated Root Shell via OpenWrt Failsafe Mode on an Exposed Serial Console</h2>
+<h4 id="summary-1"><strong>Summary</strong></h4>
+<p>With debug mode enabled, the cash register provides an unauthenticated root shell through OpenWrt Failsafe mode. An attacker with physical access to the device can enable the debug mode from the startup menu, connect a compatible serial adapter to the exposed RJ45 console port located underneath the device and enter the Failsafe mode, obtaining full root privileges without ever requiring authentication.</p>
+<h4 id="description-1"><strong>Description</strong></h4>
+<p>The device runs an operating system based on OpenWrt <code>r43404</code>, which provides an unauthenticated root shell through its built-in <a href="https://openwrt.org/docs/guide-user/troubleshooting/failsafe_and_factory_reset#failsafe_mode" target="_blank">Failsafe mode</a>.</p>
+<p>The cash register exposes an RJ45 serial console port on its rear panel, operating at 115200 baud (8N1, no flow control). With the device powered off, simultaneously pressing the <em>power</em> and <em>paper feed</em> buttons opens the startup menu (“menu di avvio”), where debug mode can be activated to enable the serial console.</p>
+<p>During the subsequent boot process, OpenWrt displays a prompt on the console allowing the operator to enter Failsafe mode by pressing <code>f</code> followed by Enter. The device then enters a minimal recovery environment without starting most normal services, exposing a shell that requires no authentication and runs with root privileges.</p>
+<p>Notably, the same ext3 root filesystem used during normal operation is mounted directly at <code>/</code> with read-write permissions, granting unrestricted access to and modification of its contents.</p>
+<p>The images below illustrate the connection to the serial connector and the access to the failsafe mode shell via the serial interface:</p>
+<p>
+    <span class="image-container">
+        <span class="link">
+            <img src="/olivetti-cash-register-cve/1ded9ae3-5b06-4dbb-b7bd-fa2d1826016e.png" style="display: block; width: 100%; max-width: 28em; height: auto; margin: 1.5em auto">
+        </span>
+    </span>
+</p>
+<p>
+    <span class="image-container">
+        <span class="link">
+            <img src="/olivetti-cash-register-cve/fdcaab4c-5f3a-4232-9d39-04c0cc880ea2.png" style="display: block; width: 100%; max-width: 40em; height: auto; margin: 1.5em auto">
+        </span>
+    </span>
+</p>
+<p>An attacker capable of activating Failsafe mode and accessing its shell would obtain unrestricted root-level access, allowing them to read or modify stored data and secrets, persistently alter the operating system by installing arbitrary software, steal credentials, and establish persistent remote access.</p>
+<h2 id="disclosure-timeline">Disclosure Timeline</h2>
+<ul style="margin-bottom: 10px">
+<li><b>July-August 2026</b>: we conduct our research and discover the two vulnerabilities.</li>
+<li style="margin-top: 0px;"><b>August 25, 2026</b>: we report the vulnerabilities to CSIRT Italia.</li>
+<li style="margin-top: 0px;"><b>August 26, 2026</b>: CSIRT Italia acknowledges the disclosure submission and forwards it to the vendor.</li>
+<li style="margin-top: 0px;"><b>September 11, 2026</b>: the vendor has acknowledged the vulnerabilities and is developing a fix.</li>
+<li style="margin-top: 0px;"><b>October 2, 2026</b>: the vendor has fixed both vulnerabilities and is rolling out a patch.</li>
+<li style="margin-top: 0px;"><b>October 24, 2026</b>: CSIRT Italia confirms the reservation of two CVE IDs and sets the public disclosure date for December 14, 2026.</li>
+<li style="margin-top: 0px;"><b>December 14, 2026</b>: public disclosure.</li>
+</ul>
+<h2 id="upcoming-post--related-talk">Upcoming Post &amp; Related Talk</h2>
+<p>We are working on a more extensive post that covers how we approached the research, how we reverse engineered the device, and what we learned along the way.</p>
+<p>Our RomHack Camp 2026 talk, &ldquo;<em>Cash, Card or Root? Security Archaeology of a Fiscal Cash Register</em>&rdquo;, presents some highlights of this work.</p>
+<div style="position: relative; width: 100%; padding-bottom: 56.25%;">
+<iframe src="https://www.youtube.com/embed/40bQarrAdHg" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen style="position: absolute; top: 0; left: 0; width: 100%; height: 100%; border: 0;"></iframe>
+</div>
+<h2 id="references">References</h2>
+<ul>
+<li><a href="https://www.acn.gov.it/portale/w/risolte-vulnerabilita-in-olivetti-form-200-plus" target="_blank">ACN – Risolte vulnerabilità in Olivetti Form 200 Plus</a></li>
+<li style="margin-top: 0px;"><a href="https://www.cve.org/CVERecord?id=CVE-2026-112166" target="_blank">CVE-2026-112166</a></li>
+<li style="margin-top: 0px;"><a href="https://www.cve.org/CVERecord?id=CVE-2026-112167" target="_blank">CVE-2026-112167</a></li>
+</ul></article><section class="article labels"><a class="tag" href=/it/tags/reverse-engineering/>reverse engineering</a><a class="tag" href=/it/tags/cve/>cve</a><a class="tag" href=/it/tags/pos-terminal/>pos-terminal</a></section>
+
+
+
+<style>
+#share-buttons {display: inline-block; vertical-align: middle; }
+#share-buttons:after {content: ""; display: block; clear: both;}
+#share-buttons > div {
+position: relative;
+text-align: left; 
+height: 36px; 
+width: 32px; 
+float: left; 
+text-align: center;
+}
+#share-buttons > div > svg {height: 16px; fill: #d5d5d5; margin-top: 10px;}
+#share-buttons > div:hover {cursor: pointer;}
+#share-buttons > div.twitter:hover > svg {fill: #55ACEE;}
+#share-buttons > div.linkedin:hover > svg {fill: #0077b5;}
+#share-buttons > div.mail:hover > svg {fill: #7D7D7D;}
+#share-buttons > div.twitter > svg {height: 20px; margin-top: 8px;}
+#share-buttons > div.linkedin > svg {height: 19px; margin-top: 7px;}
+#share-buttons > div.mail > svg {height: 14px; margin-top: 11px;}
+</style>
+
+<div>
+<span style="color: silver">Condividi post: </span><div id="share-buttons">
+<div class="twitter" title="Twitter" onclick="window.open('https://twitter.com/intent/tweet?text=https%3A%2F%2Fblog.jacopo.io%2Fit%2Fpost%2Folivetti-cash-register-cve%2F%20%E2%80%93%20by%20%40jacopoj_');"><svg viewBox="0 0 1792 1792" xmlns="http://www.w3.org/2000/svg"><path d="M1684 408q-67 98-162 167 1 14 1 42 0 130-38 259.5t-115.5 248.5-184.5 210.5-258 146-323 54.5q-271 0-496-145 35 4 78 4 225 0 401-138-105-2-188-64.5t-114-159.5q33 5 61 5 43 0 85-11-112-23-185.5-111.5t-73.5-205.5v-4q68 38 146 41-66-44-105-115t-39-154q0-88 44-163 121 149 294.5 238.5t371.5 99.5q-8-38-8-74 0-134 94.5-228.5t228.5-94.5q140 0 236 102 109-21 205-78-37 115-142 178 93-10 186-50z"/></svg></div>
+<div class="linkedin" title="Linkedin" onclick="window.open('https://www.linkedin.com/sharing/share-offsite/?url=https%3A%2F%2Fblog.jacopo.io%2Fit%2Fpost%2Folivetti-cash-register-cve%2F');"><svg viewBox="0 0 1792 1792" xmlns="http://www.w3.org/2000/svg"><path d="M477 625v991h-330v-991h330zm21-306q1 73-50.5 122t-135.5 49h-2q-82 0-132-49t-50-122q0-74 51.5-122.5t134.5-48.5 133 48.5 51 122.5zm1166 729v568h-329v-530q0-105-40.5-164.5t-126.5-59.5q-63 0-105.5 34.5t-63.5 85.5q-11 30-11 81v553h-329q2-399 2-647t-1-296l-1-48h329v144h-2q20-32 41-56t56.5-52 87-43.5 114.5-15.5q171 0 275 113.5t104 332.5z"/></svg></div>
+<div class="mail" title="E-mail" onclick="window.open('mailto:?body=https%3A%2F%2Fblog.jacopo.io%2Fit%2Fpost%2Folivetti-cash-register-cve%2F');"><svg viewBox="0 0 1792 1792" xmlns="http://www.w3.org/2000/svg"><path d="M1792 710v794q0 66-47 113t-113 47h-1472q-66 0-113-47t-47-113v-794q44 49 101 87 362 246 497 345 57 42 92.5 65.5t94.5 48 110 24.5h2q51 0 110-24.5t94.5-48 92.5-65.5q170-123 498-345 57-39 100-87zm0-294q0 79-49 151t-122 123q-376 261-468 325-10 7-42.5 30.5t-54 38-52 32.5-57.5 27-50 9h-2q-23 0-50-9t-57.5-27-52-32.5-54-38-42.5-30.5q-91-64-262-182.5t-205-142.5q-62-42-117-115.5t-55-136.5q0-78 41.5-130t118.5-52h1472q65 0 112.5 47t47.5 113z"/></svg></div>
+</div>
+</div>
+</div>
+<div class="article bottom"><section class="article navigation"><p><a class="link" href="/it/post/smart-pos/"><span class="iconfont icon-article"></span>[Video] Exploring and Exploiting an Android “Smart POS” Payment Terminal</a></p></section></div></section><section id="footer">
+    <div class="footer-wrap"><div class="details social-links"><a class="item" href="https://github.com/jacopo-j" target="_blank"><span class="iconfont icon-github"></span>&nbsp;jacopo-j</a><a rel="me" class="item" href="https://infosec.exchange/@jacopo" target="_blank"><span class="iconfont icon-mastodon"></span>&nbsp;@jacopo@infosec.exchange</a><a class="item" href="https://twitter.com/jacopoj_" target="_blank"><span class="iconfont icon-twitter"></span>&nbsp;@jacopoj_</a><a class="item" href="https://www.linkedin.com/in/jacopoj" target="_blank"><span class="iconfont icon-linkedin"></span>&nbsp;jacopoj</a><a class="item" href="https://jacopo.io/contact/?type=blog&amp;locale=it" target="_blank"><span class="iconfont icon-email"></span>&nbsp;E-mail</a><a class="item" href="/it/post/index.xml" target="_blank"><span class="iconfont icon-rss"></span>&nbsp;RSS</a></div><p class="copyright">© 2018-2027 <a href='https://jacopo.io' target='_blank'>Jacopo Jannone</a></p></div>
+</section></body>
+
+</html>
